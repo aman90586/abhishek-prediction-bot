@@ -84,6 +84,8 @@ async def send_with_retry(function, **kwargs):
             await asyncio.sleep(float(delay) + 1)
 
         except (TimedOut, NetworkError):
+            if attempt == 7:
+                raise
             await asyncio.sleep(3)
 
         except TelegramError:
@@ -129,13 +131,16 @@ async def send_sticker(bot, number):
 # ==============================
 
 async def send_game_link(bot):
-    if game_link:
-        await send_with_retry(
-            bot.send_message,
-            chat_id=CHANNEL,
-            text=game_link,
-            disable_web_page_preview=False
-        )
+    if not game_link:
+        print("GAME LINK NOT SET")
+        return
+
+    await send_with_retry(
+        bot.send_message,
+        chat_id=CHANNEL,
+        text=game_link,
+        disable_web_page_preview=False
+    )
 
 # ==============================
 # PREDICTION MESSAGE
@@ -177,6 +182,7 @@ async def run_session(application):
     global current_period
 
     if session_lock.locked():
+        print("SESSION ALREADY RUNNING")
         return
 
     async with session_lock:
@@ -184,11 +190,10 @@ async def run_session(application):
         prediction_count = 0
         stop_event.clear()
 
-        # Random starting period for each session
         current_period = random.randint(1, 10000)
 
         try:
-            # Game link first
+            # Starting game link
             await send_game_link(application.bot)
 
             # Session start sticker
@@ -206,8 +211,6 @@ async def run_session(application):
                 )
 
                 prediction_count += 1
-
-                # Next period number
                 current_period += 1
 
                 # Wait one minute
@@ -219,16 +222,29 @@ async def run_session(application):
                 # Two random WIN stickers
                 await send_win_stickers(application.bot)
 
-            # Session end
-            await send_sticker(application.bot, END_STICKER)
-
-            # Game link again
-            await send_game_link(application.bot)
-
         except Exception as error:
             print("SESSION ERROR:", error)
 
         finally:
+            # Always try session end sticker
+            try:
+                await send_sticker(
+                    application.bot,
+                    END_STICKER
+                )
+                print("SESSION END STICKER SENT")
+
+            except Exception as error:
+                print("END STICKER ERROR:", error)
+
+            # Always try final game link
+            try:
+                await send_game_link(application.bot)
+                print("FINAL GAME LINK SENT")
+
+            except Exception as error:
+                print("FINAL GAME LINK ERROR:", error)
+
             session_running = False
             print("SESSION FINISHED")
 
@@ -292,7 +308,8 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "BIGG/SMALL: Random\n"
         "WIN Stickers: Active\n"
         "LOSS: Removed\n"
-        f"Current Period: {current_period}"
+        f"Current Period: {current_period}\n"
+        f"Game Link: {'Set' if game_link else 'Not Set'}"
     )
 
 
@@ -380,7 +397,9 @@ async def allstickers(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def main():
     if not BOT_TOKEN:
-        raise RuntimeError("BOT_TOKEN is missing in Railway Variables.")
+        raise RuntimeError(
+            "BOT_TOKEN is missing in Railway Variables."
+        )
 
     application = (
         Application.builder()
@@ -410,4 +429,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-                
+    
