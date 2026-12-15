@@ -1,20 +1,26 @@
 
 import os
-import json
 import asyncio
 import random
 from datetime import time as dt_time
 from zoneinfo import ZoneInfo
 
 from telegram import Update
-from telegram.error import RetryAfter, TimedOut, NetworkError
+from telegram.error import (
+    TelegramError,
+    RetryAfter,
+    TimedOut,
+    NetworkError,
+)
 from telegram.ext import (
     Application,
     CommandHandler,
     ContextTypes,
 )
 
-# =============== SETTINGS ===============
+# ==============================
+# BOT SETTINGS
+# ==============================
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 
@@ -31,65 +37,83 @@ END_STICKER = 104
 WIN_STICKERS = [14, 45, 47, 79, 63, 64, 72, 73, 85, 86]
 
 PREDICTIONS_PER_SESSION = 5
+PREDICTION_DELAY = 60
 
-DATA_FILE = "bot_data.json"
+SESSION_TIMES = [
+    dt_time(11, 0, tzinfo=IST),
+    dt_time(15, 0, tzinfo=IST),
+    dt_time(20, 0, tzinfo=IST),
+]
 
-stop_event = asyncio.Event()
+# ==============================
+# BOT STATE
+# ==============================
+
+sticker_cache = None
 session_lock = asyncio.Lock()
+stop_event = asyncio.Event()
 
+session_running = False
+prediction_count = 0
+current_period = 0
+game_link = ""
 
-# =============== DATA ===============
+# ==============================
+# ADMIN CHECK
+# ==============================
 
-def load_data():
-    try:
-        with open(DATA_FILE, "r") as f:
-            return json.load(f)
-    except Exception:
-        return {"game_link": ""}
+def is_admin(update: Update):
+    return (
+        update.effective_user
+        and update.effective_user.id == ADMIN_ID
+    )
 
+# ==============================
+# RETRY SYSTEM
+# ==============================
 
-def save_data():
-    with open(DATA_FILE, "w") as f:
-        json.dump(data, f)
-
-
-data = load_data()
-
-
-# =============== TELEGRAM RETRY ===============
-
-async def send_with_retry(function, *args, **kwargs):
+async def send_with_retry(function, **kwargs):
     for attempt in range(8):
         try:
-            return await function(*args, **kwargs)
+            return await function(**kwargs)
 
-        except RetryAfter as e:
-            wait_time = getattr(e, "retry_after", 5)
-            await asyncio.sleep(float(wait_time) + 1)
+        except RetryAfter as error:
+            delay = error.retry_after
+            if hasattr(delay, "total_seconds"):
+                delay = delay.total_seconds()
+            await asyncio.sleep(float(delay) + 1)
 
-        except (TimedOut, NetworkError) as e:
-            print(f"Telegram network error: {e}")
-            await asyncio.sleep(3 + attempt)
+        except (TimedOut, NetworkError):
+            await asyncio.sleep(3)
+
+        except TelegramError:
+            if attempt == 7:
+                raise
+            await asyncio.sleep(3)
 
     raise RuntimeError("Telegram send failed after retries")
 
-
-# =============== STICKERS ===============
+# ==============================
+# STICKER FUNCTIONS
+# ==============================
 
 async def get_stickers(bot):
-    if "sticker_list" not in bot_data:
+    global sticker_cache
+
+    if sticker_cache is None:
         sticker_set = await bot.get_sticker_set(STICKER_PACK)
-        bot_data["sticker_list"] = sticker_set.stickers
+        sticker_cache = sticker_set.stickers
 
-    return bot_data["sticker_list"]
+    return sticker_cache
 
 
-async def send_sticker_number(bot, number):
+async def send_sticker(bot, number):
     stickers = await get_stickers(bot)
 
     if number < 1 or number > len(stickers):
         raise ValueError(
-            f"Sticker #{number} not found. Total: {len(stickers)}"
+            f"Sticker #{number} was not loaded. "
+            f"Total stickers: {len(stickers)}"
         )
 
     sticker = stickers[number - 1]
@@ -100,22 +124,22 @@ async def send_sticker_number(bot, number):
         sticker=sticker.file_id
     )
 
-
-# =============== GAME LINK ===============
+# ==============================
+# GAME LINK
+# ==============================
 
 async def send_game_link(bot):
-    link = data.get("game_link", "")
-
-    if link:
+    if game_link:
         await send_with_retry(
             bot.send_message,
             chat_id=CHANNEL,
-            text=link,
+            text=game_link,
             disable_web_page_preview=False
         )
 
-
-# =============== PREDICTION ===============
+# ==============================
+# PREDICTION MESSAGE
+# ==============================
 
 async def send_prediction(bot, period):
     result = random.choice(["BIGG", "SMALL"])
@@ -123,8 +147,7 @@ async def send_prediction(bot, period):
     message = (
         "🚀🚀 WINGO 1 MIN 🚀🚀\n\n"
         f"     👍👍 {result} 👍👍\n\n"
-        f"PERIOD NO 👆 🌟👑\n"
-        f"{period}\n\n"
+        f"PERIOD NO   {period}\n\n"
         "BET 🎉 -IN LIVE * BET 😃"
     )
 
@@ -134,114 +157,123 @@ async def send_prediction(bot, period):
         text=message
     )
 
+# ==============================
+# WIN STICKERS
+# ==============================
 
-# =============== SESSION ===============
+async def send_win_stickers(bot):
+    selected = random.sample(WIN_STICKERS, 2)
 
-async def run_session(bot):
+    for number in selected:
+        await send_sticker(bot, number)
+
+# ==============================
+# SESSION SYSTEM
+# ==============================
+
+async def run_session(application):
+    global session_running
+    global prediction_count
+    global current_period
+
     if session_lock.locked():
-        print("Session already running")
         return
 
     async with session_lock:
+        session_running = True
+        prediction_count = 0
         stop_event.clear()
 
+        # Random starting period for each session
+        current_period = random.randint(1, 10000)
+
         try:
-            print("SESSION STARTED")
+            # Game link first
+            await send_game_link(application.bot)
 
-            await send_game_link(bot)
+            # Session start sticker
+            await send_sticker(application.bot, START_STICKER)
 
-            if stop_event.is_set():
-                return
-
-            await send_sticker_number(bot, START_STICKER)
-
-            starting_period = random.randint(1, 9996)
-
-            for i in range(PREDICTIONS_PER_SESSION):
+            # Five predictions
+            for _ in range(PREDICTIONS_PER_SESSION):
 
                 if stop_event.is_set():
                     break
 
-                period = starting_period + i
+                await send_prediction(
+                    application.bot,
+                    current_period
+                )
 
-                await send_prediction(bot, period)
+                prediction_count += 1
 
-                try:
-                    await asyncio.wait_for(
-                        stop_event.wait(),
-                        timeout=60
-                    )
-                    break
+                # Next period number
+                current_period += 1
 
-                except asyncio.TimeoutError:
-                    pass
+                # Wait one minute
+                await asyncio.sleep(PREDICTION_DELAY)
 
                 if stop_event.is_set():
                     break
 
-                selected = random.sample(WIN_STICKERS, 2)
+                # Two random WIN stickers
+                await send_win_stickers(application.bot)
 
-                for sticker_number in selected:
-                    if stop_event.is_set():
-                        break
+            # Session end
+            await send_sticker(application.bot, END_STICKER)
 
-                    await send_sticker_number(
-                        bot,
-                        sticker_number
-                    )
+            # Game link again
+            await send_game_link(application.bot)
 
-            print("SESSION FINISHED")
-
-        except Exception as e:
-            print("SESSION ERROR:", repr(e))
+        except Exception as error:
+            print("SESSION ERROR:", error)
 
         finally:
-            try:
-                await send_sticker_number(bot, END_STICKER)
-                await send_game_link(bot)
-            except Exception as e:
-                print("SESSION END ERROR:", repr(e))
+            session_running = False
+            print("SESSION FINISHED")
 
+# ==============================
+# SCHEDULED SESSIONS
+# ==============================
 
 async def scheduled_session(context: ContextTypes.DEFAULT_TYPE):
-    await run_session(context.bot)
+    await run_session(context.application)
 
-
-# =============== ADMIN CHECK ===============
-
-def is_admin(update):
-    return (
-        update.effective_user is not None
-        and update.effective_user.id == ADMIN_ID
-    )
-
-
-# =============== COMMANDS ===============
+# ==============================
+# COMMANDS
+# ==============================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return
 
     await update.message.reply_text(
-        "ABHISHEK PREDICTION BOT ACTIVE ✅"
+        "🤖 ABHISHEK PREDICTION BOT ACTIVE\n\n"
+        "/status - Bot status\n"
+        "/setlink LINK - Set game link\n"
+        "/testsession - Test session\n"
+        "/stop - Stop session\n"
+        "/teststicker NUMBER - Test sticker\n"
+        "/allstickers - Sticker pack information"
     )
 
 
 async def setlink(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global game_link
+
     if not is_admin(update):
         return
 
     if not context.args:
         await update.message.reply_text(
-            "Use: /setlink YOUR_GAME_LINK"
+            "Use:\n/setlink https://your-game-link.com"
         )
         return
 
-    data["game_link"] = " ".join(context.args)
-    save_data()
+    game_link = " ".join(context.args)
 
     await update.message.reply_text(
-        "Game link updated successfully ✅"
+        "✅ Game link updated successfully."
     )
 
 
@@ -249,19 +281,18 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return
 
-    session_status = (
-        "Running" if session_lock.locked() else "Stopped"
-    )
+    session_status = "Running" if session_running else "Stopped"
 
     await update.message.reply_text(
-        "BOT STATUS\n"
+        "🤖 ABHISHEK BOT STATUS\n\n"
         f"Session: {session_status}\n"
         f"Channel: {CHANNEL}\n"
-        "Predictions: 5\n"
+        f"Predictions: {PREDICTIONS_PER_SESSION}\n"
         "Period: Random start + 1\n"
         "BIGG/SMALL: Random\n"
         "WIN Stickers: Active\n"
-        "LOSS: Removed"
+        "LOSS: Removed\n"
+        f"Current Period: {current_period}"
     )
 
 
@@ -271,25 +302,33 @@ async def testsession(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if session_lock.locked():
         await update.message.reply_text(
-            "Session already running."
+            "⚠️ A session is already running."
         )
         return
 
     await update.message.reply_text(
-        "Test session started."
+        "✅ Test session started."
     )
 
-    asyncio.create_task(run_session(context.bot))
+    asyncio.create_task(
+        run_session(context.application)
+    )
 
 
 async def stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return
 
+    if not session_running:
+        await update.message.reply_text(
+            "No session is running."
+        )
+        return
+
     stop_event.set()
 
     await update.message.reply_text(
-        "Stop command sent."
+        "🛑 Stop request received."
     )
 
 
@@ -297,24 +336,23 @@ async def teststicker(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return
 
-    if not context.args or not context.args[0].isdigit():
+    if not context.args:
         await update.message.reply_text(
-            "Use: /teststicker NUMBER"
+            "Use: /teststicker 1"
         )
         return
 
-    number = int(context.args[0])
-
     try:
-        await send_sticker_number(context.bot, number)
+        number = int(context.args[0])
+        await send_sticker(context.bot, number)
 
         await update.message.reply_text(
-            f"Sticker #{number} sent to channel."
+            f"✅ Sticker #{number} sent to channel."
         )
 
-    except Exception as e:
+    except Exception as error:
         await update.message.reply_text(
-            f"Sticker error: {e}"
+            f"❌ Sticker error: {error}"
         )
 
 
@@ -326,68 +364,50 @@ async def allstickers(update: Update, context: ContextTypes.DEFAULT_TYPE):
         stickers = await get_stickers(context.bot)
 
         await update.message.reply_text(
-            f"Total stickers loaded: {len(stickers)}"
+            f"✅ Sticker pack loaded.\n"
+            f"Total stickers: {len(stickers)}\n"
+            "Use /teststicker NUMBER to test a sticker."
         )
 
-        for number, sticker in enumerate(stickers, start=1):
-            await send_with_retry(
-                context.bot.send_sticker,
-                chat_id=update.effective_chat.id,
-                sticker=sticker.file_id
-            )
-
-            await asyncio.sleep(0.5)
-
-    except Exception as e:
+    except Exception as error:
         await update.message.reply_text(
-            f"Sticker error: {e}"
+            f"❌ Sticker pack error: {error}"
         )
 
-
-# =============== MAIN ===============
-
-bot_data = {}
-
+# ==============================
+# MAIN
+# ==============================
 
 def main():
     if not BOT_TOKEN:
-        raise RuntimeError(
-            "BOT_TOKEN environment variable missing"
-        )
+        raise RuntimeError("BOT_TOKEN is missing in Railway Variables.")
 
-    app = (
+    application = (
         Application.builder()
         .token(BOT_TOKEN)
         .build()
     )
 
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("setlink", setlink))
-    app.add_handler(CommandHandler("status", status))
-    app.add_handler(CommandHandler("testsession", testsession))
-    app.add_handler(CommandHandler("stop", stop))
-    app.add_handler(CommandHandler("teststicker", teststicker))
-    app.add_handler(CommandHandler("allstickers", allstickers))
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("setlink", setlink))
+    application.add_handler(CommandHandler("status", status))
+    application.add_handler(CommandHandler("testsession", testsession))
+    application.add_handler(CommandHandler("stop", stop))
+    application.add_handler(CommandHandler("teststicker", teststicker))
+    application.add_handler(CommandHandler("allstickers", allstickers))
 
-    app.job_queue.run_daily(
-        scheduled_session,
-        time=dt_time(11, 0, tzinfo=IST)
-    )
-
-    app.job_queue.run_daily(
-        scheduled_session,
-        time=dt_time(15, 0, tzinfo=IST)
-    )
-
-    app.job_queue.run_daily(
-        scheduled_session,
-        time=dt_time(20, 0, tzinfo=IST)
-    )
+    # Daily sessions in Indian time
+    for session_time in SESSION_TIMES:
+        application.job_queue.run_daily(
+            scheduled_session,
+            time=session_time
+        )
 
     print("ABHISHEK BOT STARTING...")
 
-    app.run_polling(drop_pending_updates=True)
+    application.run_polling()
 
 
 if __name__ == "__main__":
     main()
+                
