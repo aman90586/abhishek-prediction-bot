@@ -19,7 +19,7 @@ from telegram.ext import (
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 
 ADMIN_ID = 8684832313
-CHANNEL = "@ABHISHEKAGEN"
+CHANNEL = "@predictionkingguri"
 
 IST = ZoneInfo("Asia/Kolkata")
 
